@@ -88,7 +88,7 @@ The following specification (either physical or virtual machine resources) is re
 |------|----------------|-------|
 | Go | 1.21 | Required. Install from https://go.dev/dl/ |
 | CMake | 3.26 | Auto-installed by install_deps.sh |
-| Conan | 2.25.1 | Auto-installed by install_deps.sh |
+| Conan | 2.33.0 | Auto-installed by install_deps.sh |
 | Rust | 1.94 | Auto-installed by install_deps.sh |
 
 ### Compiler Setup
@@ -172,7 +172,7 @@ Milvus uses Conan to manage third-party dependencies for c++.
 Install Conan:
 
 ```shell
-pip install conan==2.25.1
+pip install conan==2.33.0
 ```
 
 ##### Working on master and release-2.5 / release-2.6 on the same machine
@@ -184,7 +184,7 @@ Conan 2.x as your default `conan` and install Conan 1.x alongside with a
 
 ```shell
 # Default conan stays 2.x (as above)
-pipx install conan==2.25.1
+pipx install conan==2.33.0
 
 # Add Conan 1.x for release-2.5 / release-2.6 work
 pipx install conan==1.66.0 --suffix=-1
@@ -494,7 +494,7 @@ A: Python 3.12 has removed the imp module, please downgrade to 3.11 for now.
 
 Q: Conan: Unrecognized arguments: — install-folder conan
 
-A: The version is not correct. Please use Conan 2.25.1.
+A: The version is not correct. Please use Conan 2.33.0.
 
 ---
 
