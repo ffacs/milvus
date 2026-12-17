@@ -251,6 +251,106 @@ func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteClonesSchemaBeforeFil
 	s.Equal([]string{"id"}, task.columns)
 }
 
+func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteOverridesStaleSchemaExternalSourceAndSpec() {
+	paramtable.Init()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sourceSchema := &schemapb.CollectionSchema{
+		ExternalSource: "s3://old-bucket/data/",
+		ExternalSpec:   `{"format":"parquet","extfs":{"region":"us-east-1"}}`,
+		Fields: []*schemapb.FieldSchema{
+			{Name: "id", ExternalField: "id"},
+		},
+	}
+	req := &datapb.RefreshExternalCollectionTaskRequest{
+		CollectionID:   s.collectionID,
+		TaskID:         s.taskID,
+		ExternalSource: "s3://new-bucket/data/",
+		ExternalSpec:   `{"format":"parquet","extfs":{"region":"us-west-2"}}`,
+		Schema:         sourceSchema,
+		StorageConfig: &indexpb.StorageConfig{
+			StorageType: "local",
+		},
+	}
+
+	task := s.newTask(ctx, req)
+	err := task.PreExecute(ctx)
+
+	s.NoError(err)
+	s.Equal("s3://old-bucket/data/", sourceSchema.GetExternalSource())
+	s.Equal(req.GetExternalSource(), task.req.GetSchema().GetExternalSource())
+	s.Equal(req.GetExternalSpec(), task.req.GetSchema().GetExternalSpec())
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsKeepsParquetSegmentWithFooterBundleProperties() {
+	paramtable.Init()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	seg := &datapb.SegmentInfo{
+		ID:           1001,
+		NumOfRows:    100,
+		ManifestPath: packed.MarshalManifestPath("/tmp/seg-1001", 1),
+		Binlogs: []*datapb.FieldBinlog{
+			{
+				FieldID:     0,
+				ChildFields: []int64{100},
+			},
+		},
+	}
+	req := &datapb.RefreshExternalCollectionTaskRequest{
+		CollectionID:           s.collectionID,
+		TaskID:                 s.taskID,
+		ExternalSource:         "s3://bucket/data/",
+		ExternalSpec:           `{"format":"parquet"}`,
+		CurrentSegments:        []*datapb.SegmentInfo{seg},
+		PreAllocatedSegmentIds: &datapb.IDRange{Begin: 2000, End: 2100},
+		StorageConfig:          &indexpb.StorageConfig{StorageType: "local"},
+		Schema: &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "id", ExternalField: "id"},
+			},
+		},
+	}
+
+	task := s.newTask(ctx, req)
+	s.Require().NoError(task.PreExecute(ctx))
+	task.preallocatedIDRange = req.GetPreAllocatedSegmentIds()
+	task.nextAllocID = task.preallocatedIDRange.Begin
+
+	// Current manifest fragment has file_size/footer_size backfilled by footer bundling,
+	// whereas freshly explored fragments from DataCoord do not.
+	currentFragments := packed.SegmentFragments{
+		seg.GetID(): {
+			{
+				FilePath: "s3://bucket/data/part-0.parquet",
+				StartRow: 0,
+				EndRow:   100,
+				RowCount: 100,
+				Properties: map[string]string{
+					"file_size":   "4096",
+					"footer_size": "512",
+				},
+			},
+		},
+	}
+	newFragments := []packed.Fragment{
+		{
+			FilePath: "s3://bucket/data/part-0.parquet",
+			StartRow: 0,
+			EndRow:   100,
+			RowCount: 100,
+		},
+	}
+
+	result, err := task.organizeSegments(ctx, currentFragments, newFragments)
+	s.Require().NoError(err)
+	s.Len(result, 1)
+	s.Equal([]int64{seg.GetID()}, task.GetKeptSegmentIDs())
+	s.Empty(task.GetUpdatedSegments())
+}
+
 func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteFallsBackToConfigWhenTargetRowsPerSegmentMissing() {
 	paramtable.Init()
 	const targetRowsPerSegmentKey = "dataNode.externalCollection.targetRowsPerSegment"

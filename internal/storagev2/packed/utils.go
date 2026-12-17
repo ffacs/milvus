@@ -487,7 +487,8 @@ func CreateSegmentManifestWithBasePath(
 }
 
 // CreateSegmentManifestWithBasePathAndExtfs creates a segment manifest and
-// injects external filesystem context when the format is milvus-table.
+// injects external filesystem context for milvus-table imports and optional
+// Parquet footer bundle aggregation.
 func CreateSegmentManifestWithBasePathAndExtfs(
 	ctx context.Context,
 	basePath string,
@@ -507,12 +508,14 @@ func CreateSegmentManifestWithBasePathAndExtfs(
 		return CreateMilvusTableManifestFromSegmentManifests(basePath, columns, fragments, storageConfig, extfs)
 	}
 
-	manifestPath, err := CreateManifestForSegment(
+	manifestPath, err := createManifestForSegment(
+		ctx,
 		basePath,
 		columns,
 		format,
 		fragments,
 		storageConfig,
+		extfs,
 	)
 	if err != nil {
 		return "", err

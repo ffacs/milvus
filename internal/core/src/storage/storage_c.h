@@ -57,6 +57,12 @@ InitStorageRuntime(int cpu_threads, int io_threads);
 CStatus
 InitArrowReaderConfig(CArrowReaderConfig c_arrow_reader_config);
 
+CStatus
+SetReaderFooterBundleEnable(bool enabled);
+
+bool
+GetReaderFooterBundleEnable();
+
 void
 SetExternalVectorPartialNullAsRowNull(bool enabled);
 

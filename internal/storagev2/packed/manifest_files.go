@@ -102,10 +102,18 @@ func ReadManifestFiles(manifestPath string, config *indexpb.StorageConfig) (*Man
 		if lob.path == nil || C.GoString(lob.path) == "" {
 			return nil, merr.WrapErrDataIntegrityMsg("manifest has empty LOB path")
 		}
+		props, err := lobFilePropertiesFromC(lob.property_keys, lob.property_values, lob.num_properties)
+		if err != nil {
+			return nil, err
+		}
 		files.LobFiles = append(files.LobFiles, LobFileInfo{
-			Path:    C.GoString(lob.path),
-			FieldID: int64(lob.field_id), TotalRows: int64(lob.total_rows),
-			ValidRows: int64(lob.valid_rows), FileSizeBytes: int64(lob.file_size_bytes),
+			Path:          C.GoString(lob.path),
+			FieldID:       int64(lob.field_id),
+			TotalRows:     int64(lob.total_rows),
+			ValidRows:     int64(lob.valid_rows),
+			FileSizeBytes: int64(lob.file_size_bytes),
+			TotalBytes:    int64(lob.total_bytes),
+			Properties:    props,
 		})
 	}
 	files.Indexes, err = manifestIndexInfos(manifest, manifestPath)

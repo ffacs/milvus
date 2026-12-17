@@ -557,6 +557,25 @@ func TestComponentParam_StorageIopsParams(t *testing.T) {
 	}
 }
 
+func TestComponentParam_StorageFooterBundleParams(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true)))
+
+	segmentEnable := &params.CommonCfg.StorageFooterBundleSegmentEnable
+	readerEnable := &params.CommonCfg.StorageFooterBundleReaderEnable
+	assert.Equal(t, "common.storage.footerBundle.segmentEnable", segmentEnable.Key)
+	assert.Equal(t, "common.storage.footerBundle.readerEnable", readerEnable.Key)
+	assert.True(t, segmentEnable.Export)
+	assert.True(t, readerEnable.Export)
+	assert.False(t, segmentEnable.GetAsBool())
+	assert.True(t, readerEnable.GetAsBool())
+
+	assert.NoError(t, params.Save(segmentEnable.Key, "true"))
+	assert.NoError(t, params.Save(readerEnable.Key, "false"))
+	assert.True(t, segmentEnable.GetAsBool())
+	assert.False(t, readerEnable.GetAsBool())
+}
+
 func TestComponentParam_StorageTalonParams(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))

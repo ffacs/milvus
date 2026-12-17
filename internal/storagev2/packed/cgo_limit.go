@@ -39,7 +39,8 @@ import (
 //
 // Blocking manifest transaction I/O (wrapped):
 //   - openTransaction          (C.loon_transaction_open)   ffi_common.go
-//   - commitTransaction        (C.loon_transaction_commit) ffi_common.go
+//   - commitTransaction /
+//     commitTransactionContext (C.loon_transaction_commit) ffi_common.go
 //   - createMilvusTableManifest
 //     (C.loon_transaction_open +
 //      C.loon_milvus_table_append_source_manifests)         manifest_ffi.go
@@ -58,6 +59,7 @@ import (
 //   - readFileWithExternalSpec (C.loon_filesystem_read_file_all)  ffi_filesystem.go
 //   - WriteFile               (C.loon_filesystem_create_dir /
 //                              C.loon_filesystem_write_file)      ffi_filesystem.go
+//   - deleteFilesWithProperties (C.loon_filesystem_delete_file)   ffi_filesystem.go
 //
 // Blocking external-source explore I/O (wrapped):
 //   - GetFileInfoFromExternalSource
@@ -66,6 +68,8 @@ import (
 //     (C.loon_exttable_explore)                                   explore_ffi.go
 //   - ReadFileInfosFromManifestPath
 //     (C.loon_exttable_read_manifest)                             explore_ffi.go
+//   - buildFooterBundleForColumnGroups
+//     (C.loon_exttable_build_footer_bundle)                       manifest_ffi.go
 //
 // Async manifest executor worker (wrapped):
 //   - runWorker               (C.milvusRunManifestTask)           manifest_async.go
@@ -124,4 +128,22 @@ func acquireManifestFFI(ctx context.Context) error {
 
 func releaseManifestFFI() {
 	manifestFFI.release()
+}
+
+// maxFooterBundleBuildConcurrency caps the number of concurrent segment-level
+// loon_exttable_build_footer_bundle calls independently of manifestFFI so
+// multi-file footer aggregations cannot monopolize the process-wide manifest
+// FFI budget. Kept conservative while upstream milvus-storage still buffers a
+// segment's raw Parquet footers before writing shards (this limits concurrent
+// segment builds, not per-segment footer memory).
+const maxFooterBundleBuildConcurrency = 8
+
+var footerBundleBuildSem = semaphore.NewWeighted(maxFooterBundleBuildConcurrency)
+
+func acquireFooterBundleBuild(ctx context.Context) error {
+	return footerBundleBuildSem.Acquire(ctx, 1)
+}
+
+func releaseFooterBundleBuild() {
+	footerBundleBuildSem.Release(1)
 }

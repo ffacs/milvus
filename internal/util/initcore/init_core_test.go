@@ -508,6 +508,27 @@ func TestInitArrowReaderConfig(t *testing.T) {
 	assert.NoError(t, InitArrowReaderConfig(pt))
 }
 
+func TestInitAndWatchFooterBundleConfig(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	key := pt.CommonCfg.StorageFooterBundleReaderEnable.Key
+	defer func() {
+		_ = pt.Reset(key)
+		_ = InitFooterBundleConfig(pt)
+	}()
+
+	assert.NoError(t, InitFooterBundleConfig(pt))
+	assert.True(t, readerFooterBundleEnabled())
+
+	assert.NotPanics(t, func() { RegisterFooterBundleConfigWatcher(pt, "test") })
+
+	assert.NoError(t, pt.Save(key, "false"))
+	assert.False(t, readerFooterBundleEnabled())
+
+	assert.NoError(t, pt.Save(key, "true"))
+	assert.True(t, readerFooterBundleEnabled())
+}
+
 func TestInitExternalVectorNullPolicy(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()

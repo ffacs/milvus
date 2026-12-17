@@ -124,6 +124,16 @@ class LoonFFIPropertiesSingleton {
     void
     ApplyArrowReaderConfig(milvus_storage::api::Properties& properties) const;
 
+    void
+    SetReaderFooterBundleEnable(bool enabled);
+
+    bool
+    GetReaderFooterBundleEnable() const;
+
+    void
+    ApplyReaderFooterBundleConfig(
+        milvus_storage::api::Properties& properties) const;
+
  private:
     mutable std::shared_mutex mutex_;
     std::shared_ptr<const milvus_storage::api::Properties> properties_ =
@@ -139,6 +149,7 @@ class LoonFFIPropertiesSingleton {
     uint32_t s3_crt_queue_sizes_ = 125;
     ExternalIopsConfig external_iops_config_{};
     std::atomic<int64_t> index_build_read_window_bytes_{0};
+    std::atomic<bool> reader_footer_bundle_enable_{true};
 };
 
 }  // namespace milvus::storage

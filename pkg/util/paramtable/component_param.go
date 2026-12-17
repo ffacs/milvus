@@ -461,6 +461,8 @@ type commonConfig struct {
 	StorageTalonMaxIdlePerAddr          ParamItem `refreshable:"false"`
 	ExternalVectorPartialNullPolicy     ParamItem `refreshable:"false"`
 	ExternalSparseConversionMemoryLimit ParamItem `refreshable:"false"`
+	StorageFooterBundleSegmentEnable    ParamItem `refreshable:"true"`
+	StorageFooterBundleReaderEnable     ParamItem `refreshable:"true"`
 
 	TraceLogMode              ParamItem `refreshable:"true"`
 	BloomFilterEnabled        ParamItem `refreshable:"false"`
@@ -1728,6 +1730,29 @@ The default matches the milvus-storage default.`,
 		Export: true,
 	}
 	p.StorageIopsMaxRate.Init(base.mgr)
+
+	p.StorageFooterBundleSegmentEnable = ParamItem{
+		Key:          "common.storage.footerBundle.segmentEnable",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc: "Aggregate trailing Parquet footer bytes into segment-level bundle files " +
+			"(_metadata/footers-*.parquet) when creating persistent external segment manifests. " +
+			"Requires immutable external Parquet files.",
+		Export: true,
+	}
+	p.StorageFooterBundleSegmentEnable.Init(base.mgr)
+
+	p.StorageFooterBundleReaderEnable = ParamItem{
+		Key:          "common.storage.footerBundle.readerEnable",
+		Version:      "3.1.0",
+		DefaultValue: "true",
+		Doc: "Allow milvus-storage readers to load Parquet footers from segment footer bundles " +
+			"when present in the manifest. Set to false as an operational kill-switch to fall back " +
+			"to per-file footer reads. Hot-reloading affects newly created readers; already-loaded " +
+			"QueryNode segments retain their property snapshot until reloaded.",
+		Export: true,
+	}
+	p.StorageFooterBundleReaderEnable.Init(base.mgr)
 
 	p.TraceLogMode = ParamItem{
 		Key:          "common.traceLogMode",

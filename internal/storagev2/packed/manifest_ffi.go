@@ -44,18 +44,23 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 const (
@@ -88,9 +93,10 @@ type Fragment struct {
 }
 
 type manifestColumnGroup struct {
-	Columns   []string
-	Fragments []Fragment
-	Format    string
+	Columns       []string
+	Fragments     []Fragment
+	Format        string
+	FooterBundles []FooterBundleInfo
 }
 
 // paimonFileMetadataProperty carries the opaque per-file descriptor attached
@@ -298,6 +304,171 @@ func columnsToAppend(existing []manifestColumnGroup, requested []string, fragmen
 	return columns, nil
 }
 
+// FooterBundleInfo mirrors LoonFooterBundleInfo from milvus-storage.
+type FooterBundleInfo struct {
+	Path     string
+	FileSize int64
+	MinPath  string
+	MaxPath  string
+}
+
+const footerBundleCleanupTimeout = 10 * time.Second
+
+func shouldBuildFooterBundle(format string) bool {
+	return format == externalspec.FormatParquet &&
+		paramtable.Get().CommonCfg.StorageFooterBundleSegmentEnable.GetAsBool()
+}
+
+func collectFooterBundlePaths(cgroups *C.LoonColumnGroups) []string {
+	if cgroups == nil || cgroups.column_group_array == nil || cgroups.num_of_column_groups == 0 {
+		return nil
+	}
+	var paths []string
+	cgArray := unsafe.Slice(cgroups.column_group_array, int(cgroups.num_of_column_groups))
+	for i := range cgArray {
+		cg := &cgArray[i]
+		if cg.footer_bundles == nil || cg.num_of_footer_bundles == 0 {
+			continue
+		}
+		bundleArray := unsafe.Slice(cg.footer_bundles, int(cg.num_of_footer_bundles))
+		for j := range bundleArray {
+			if bundleArray[j].path != nil {
+				if p := C.GoString(bundleArray[j].path); p != "" {
+					paths = append(paths, p)
+				}
+			}
+		}
+	}
+	return paths
+}
+
+func cGoStringOrEmpty(s *C.char) string {
+	if s == nil {
+		return ""
+	}
+	return C.GoString(s)
+}
+
+func readManifestFooterBundles(manifestPath string, storageConfig *indexpb.StorageConfig) ([]FooterBundleInfo, error) {
+	manifest, err := GetManifestHandle(manifestPath, storageConfig)
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to read manifest")
+	}
+	if manifest == nil {
+		return nil, merr.WrapErrServiceInternalMsg("reading manifest %s returned nil", manifestPath)
+	}
+	defer C.loon_manifest_destroy(manifest)
+
+	cgroups := &manifest.column_groups
+	if cgroups.column_group_array == nil || cgroups.num_of_column_groups == 0 {
+		return nil, nil
+	}
+	var bundles []FooterBundleInfo
+	cgArray := unsafe.Slice(cgroups.column_group_array, int(cgroups.num_of_column_groups))
+	for i := range cgArray {
+		cg := &cgArray[i]
+		if cg.footer_bundles == nil || cg.num_of_footer_bundles == 0 {
+			continue
+		}
+		bundleArray := unsafe.Slice(cg.footer_bundles, int(cg.num_of_footer_bundles))
+		for j := range bundleArray {
+			b := &bundleArray[j]
+			bundles = append(bundles, FooterBundleInfo{
+				Path:     cGoStringOrEmpty(b.path),
+				FileSize: int64(b.file_size),
+				MinPath:  cGoStringOrEmpty(b.min_path),
+				MaxPath:  cGoStringOrEmpty(b.max_path),
+			})
+		}
+	}
+	return bundles, nil
+}
+
+func buildFooterBundleForColumnGroups(
+	ctx context.Context,
+	basePath string,
+	columnGroups *C.LoonColumnGroups,
+	storageConfig *indexpb.StorageConfig,
+	cProperties *C.LoonProperties,
+	extfsInjected bool,
+	extfs ExternalSpecContext,
+) (*C.LoonColumnGroups, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if err := acquireFooterBundleBuild(ctx); err != nil {
+		return nil, nil, err
+	}
+	defer releaseFooterBundleBuild()
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	cBuildProps := cProperties
+	if cBuildProps == nil || (extfs.Source != "" && !extfsInjected) {
+		var err error
+		cBuildProps, err = MakePropertiesFromStorageConfig(storageConfig, nil)
+		if err != nil {
+			return nil, nil, merr.Wrap(err, "failed to create properties for footer bundle")
+		}
+		defer C.loon_properties_free(cBuildProps)
+
+		if err := injectExternalSpecProperties(cBuildProps, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
+			return nil, nil, merr.Wrap(err, "inject extfs for footer bundle")
+		}
+	}
+
+	cBasePath := C.CString(basePath)
+	defer C.free(unsafe.Pointer(cBasePath))
+
+	var outColumnGroups *C.LoonColumnGroups
+	if err := acquireManifestFFI(ctx); err != nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		releaseManifestFFI()
+		return nil, nil, err
+	}
+	result := C.loon_exttable_build_footer_bundle(cBasePath, columnGroups, cBuildProps, &outColumnGroups)
+	releaseManifestFFI()
+
+	if err := HandleLoonFFIResult(result); err != nil {
+		if outColumnGroups != nil {
+			C.loon_column_groups_destroy(outColumnGroups)
+		}
+		return nil, nil, merr.WrapErrStorage(err, "loon_exttable_build_footer_bundle failed")
+	}
+	if outColumnGroups == nil {
+		return nil, nil, nil
+	}
+	return outColumnGroups, collectFooterBundlePaths(outColumnGroups), nil
+}
+
+func cleanupFooterBundleFiles(
+	ctx context.Context,
+	basePath string,
+	bundlePaths []string,
+	cProperties *C.LoonProperties,
+	extfs ExternalSpecContext,
+) {
+	if len(bundlePaths) == 0 || cProperties == nil {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), footerBundleCleanupTimeout)
+	defer cancel()
+	logCtx := ctx
+	if logCtx == nil {
+		logCtx = context.TODO()
+	}
+	deleteFilesWithProperties(cleanupCtx, cProperties, basePath, bundlePaths, extfs, func(bundlePath string, err error) {
+		mlog.Warn(logCtx, "failed to delete uncommitted footer bundle file",
+			mlog.String("basePath", basePath),
+			mlog.String("bundlePath", bundlePath),
+			mlog.Err(err))
+	})
+}
+
 // CreateManifestForSegment creates a manifest file for a segment.
 // It creates column groups from fragments and commits them using a transaction.
 // Returns the manifest path string that can be stored in SegmentInfo.manifest_path.
@@ -308,6 +479,24 @@ func CreateManifestForSegment(
 	fragments []Fragment,
 	storageConfig *indexpb.StorageConfig,
 ) (string, error) {
+	return createManifestForSegment(context.Background(), basePath, columns, format, fragments, storageConfig, ExternalSpecContext{})
+}
+
+func createManifestForSegment(
+	ctx context.Context,
+	basePath string,
+	columns []string,
+	format string,
+	fragments []Fragment,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if len(fragments) == 0 {
 		return "", merr.WrapErrServiceInternalMsg("fragments cannot be empty")
 	}
@@ -326,24 +515,81 @@ func CreateManifestForSegment(
 	}
 	defer C.loon_properties_free(cProperties)
 
+	// If basePath is an absolute URI, inject extfs onto cProperties so footer
+	// bundle build, transaction open, and failure cleanup resolve against the
+	// same filesystem configuration.
+	extfsInjected := false
+	if extfs.Source != "" && strings.Contains(basePath, "://") {
+		if err := injectExternalSpecProperties(cProperties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
+			return "", merr.Wrap(err, "inject extfs for segment manifest")
+		}
+		extfsInjected = true
+	}
+
+	targetColumnGroups := columnGroups
+	var bundlePaths []string
+	if shouldBuildFooterBundle(format) {
+		bundled, paths, err := buildFooterBundleForColumnGroups(ctx, basePath, columnGroups, storageConfig, cProperties, extfsInjected, extfs)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			mlog.Warn(ctx, "failed to build footer bundle, falling back to manifest without footer bundle",
+				mlog.String("basePath", basePath),
+				mlog.String("format", format),
+				mlog.Err(err))
+		} else if bundled != nil {
+			defer C.loon_column_groups_destroy(bundled)
+			targetColumnGroups = bundled
+			bundlePaths = paths
+		}
+	}
+
+	// Best-effort cleanup of newly written footer bundle shards whenever this
+	// function fails to return a committed manifest path. Even in an ambiguous
+	// post-call commit transport error where the manifest object landed on
+	// storage, the caller discards this failed segment (and any reader would
+	// safely fall back to per-file footers if a bundle shard is missing).
+	committed := false
+	defer func() {
+		if !committed && len(bundlePaths) > 0 {
+			cleanupFooterBundleFiles(ctx, basePath, bundlePaths, cProperties, extfs)
+		}
+	}()
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
 	// Begin transaction at the earliest version
-	transactionHandle, err := openTransaction(context.Background(), ManifestJSON{BasePath: basePath, ManifestVersion: ManifestEarliest}, cProperties,
+	transactionHandle, err := openTransaction(ctx, ManifestJSON{BasePath: basePath, ManifestVersion: ManifestEarliest}, cProperties,
 		C.LOON_TRANSACTION_RESOLVE_OVERWRITE, getRetryLimit())
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
 		return "", merr.WrapErrStorage(err, "loon_transaction_open failed")
 	}
 	defer C.loon_transaction_destroy(transactionHandle)
 
 	// Append files to transaction
-	result := C.loon_transaction_append_files(transactionHandle, columnGroups)
+	result := C.loon_transaction_append_files(transactionHandle, targetColumnGroups)
 	if err := HandleLoonFFIResult(result); err != nil {
 		return "", merr.WrapErrStorage(err, "loon_transaction_append_files failed")
 	}
 
-	manifestPath, err := commitTransaction(transactionHandle, basePath, storageConfig)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	manifestPath, err := commitTransactionContext(ctx, transactionHandle, basePath, storageConfig)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
 		return "", merr.WrapErrStorage(err, "loon_transaction_commit failed")
 	}
+	committed = true
 	return manifestPath, nil
 }
 
@@ -1168,6 +1414,23 @@ func decodeManifestColumnGroups(manifestPath string, manifest *C.LoonManifest) (
 			}
 		}
 
+		if cg.footer_bundles == nil && cg.num_of_footer_bundles > 0 {
+			return nil, merr.WrapErrServiceInternalMsg("footer_bundles array is nil but num_of_footer_bundles is %d in column group %d", cg.num_of_footer_bundles, i)
+		}
+		if cg.footer_bundles != nil && cg.num_of_footer_bundles > 0 {
+			bundleArray := unsafe.Slice(cg.footer_bundles, int(cg.num_of_footer_bundles))
+			group.FooterBundles = make([]FooterBundleInfo, 0, len(bundleArray))
+			for j := range bundleArray {
+				b := &bundleArray[j]
+				group.FooterBundles = append(group.FooterBundles, FooterBundleInfo{
+					Path:     cGoStringOrEmpty(b.path),
+					FileSize: int64(b.file_size),
+					MinPath:  cGoStringOrEmpty(b.min_path),
+					MaxPath:  cGoStringOrEmpty(b.max_path),
+				})
+			}
+		}
+
 		groups = append(groups, group)
 	}
 
@@ -1195,7 +1458,12 @@ func ReadManifestColumnGroups(manifestPath string, storageConfig *indexpb.Storag
 				Properties: f.Properties,
 			})
 		}
-		out = append(out, ColumnGroupEntry{Columns: g.Columns, Format: g.Format, Files: files})
+		out = append(out, ColumnGroupEntry{
+			Columns:       g.Columns,
+			Format:        g.Format,
+			Files:         files,
+			FooterBundles: slices.Clone(g.FooterBundles),
+		})
 	}
 	return out, nil
 }
@@ -1287,6 +1555,28 @@ func AppendSegmentManifestColumns(
 		return oldManifestPath, nil
 	}
 
+	if format == externalspec.FormatParquet {
+		if matchingBundles := matchingFooterBundlesForFragments(existingGroups, fragments); len(matchingBundles) > 0 {
+			files := make([]ColumnGroupFileEntry, 0, len(fragments))
+			for _, f := range fragments {
+				files = append(files, ColumnGroupFileEntry{
+					Path:       f.FilePath,
+					StartIndex: f.StartRow,
+					EndIndex:   f.EndRow,
+					Properties: maps.Clone(f.Properties),
+				})
+			}
+			return CommitManifestUpdates(oldManifestPath, storageConfig, &ManifestUpdates{
+				ColumnGroups: []ColumnGroupEntry{{
+					Columns:       columns,
+					Format:        format,
+					Files:         files,
+					FooterBundles: slices.Clone(matchingBundles),
+				}},
+			})
+		}
+	}
+
 	columnGroups, err := createColumnGroups(columns, format, fragments)
 	if err != nil {
 		return "", merr.Wrap(err, "failed to create column groups")
@@ -1308,6 +1598,18 @@ func AppendSegmentManifestColumns(
 	return CommitManifestUpdates(oldManifestPath, storageConfig, &ManifestUpdates{
 		NewFiles: newFiles,
 	})
+}
+
+func matchingFooterBundlesForFragments(existing []manifestColumnGroup, fragments []Fragment) []FooterBundleInfo {
+	for _, group := range existing {
+		if group.Format != externalspec.FormatParquet || len(group.FooterBundles) == 0 {
+			continue
+		}
+		if sameFragmentSet(group.Fragments, fragments) {
+			return group.FooterBundles
+		}
+	}
+	return nil
 }
 
 func formatSetString(formats map[string]struct{}) string {

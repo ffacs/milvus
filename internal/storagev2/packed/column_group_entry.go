@@ -32,9 +32,10 @@ import (
 // DataCoord can re-run the transaction on the current manifest version.
 // Mirrors LoonColumnGroup in milvus-storage's ffi_c.h.
 type ColumnGroupEntry struct {
-	Columns []string
-	Format  string
-	Files   []ColumnGroupFileEntry
+	Columns       []string
+	Format        string
+	Files         []ColumnGroupFileEntry
+	FooterBundles []FooterBundleInfo
 }
 
 // ColumnGroupFileEntry mirrors LoonColumnGroupFile: one file in a column group
@@ -111,6 +112,22 @@ func columnGroupEntriesFromC(cColumnGroups *C.LoonColumnGroups) ([]ColumnGroupEn
 					Properties: properties,
 				}
 				entry.Files = append(entry.Files, fileEntry)
+			}
+		}
+		if cg.footer_bundles == nil && cg.num_of_footer_bundles > 0 {
+			return nil, merr.WrapErrServiceInternalMsg("footer_bundles array is nil but num_of_footer_bundles is %d in column group %d", cg.num_of_footer_bundles, i)
+		}
+		if cg.footer_bundles != nil && cg.num_of_footer_bundles > 0 {
+			bundleArray := unsafe.Slice(cg.footer_bundles, int(cg.num_of_footer_bundles))
+			entry.FooterBundles = make([]FooterBundleInfo, 0, len(bundleArray))
+			for j := range bundleArray {
+				b := &bundleArray[j]
+				entry.FooterBundles = append(entry.FooterBundles, FooterBundleInfo{
+					Path:     cGoStringOrEmpty(b.path),
+					FileSize: int64(b.file_size),
+					MinPath:  cGoStringOrEmpty(b.min_path),
+					MaxPath:  cGoStringOrEmpty(b.max_path),
+				})
 			}
 		}
 		entries = append(entries, entry)
@@ -213,6 +230,19 @@ func addOneColumnGroupEntry(handle C.LoonTransactionHandle, entry ColumnGroupEnt
 		cg.files = (*C.LoonColumnGroupFile)(files)
 	}
 	cg.num_of_files = C.uint32_t(len(entry.Files))
+
+	if len(entry.FooterBundles) > 0 {
+		bundles := alloc(len(entry.FooterBundles), unsafe.Sizeof(C.LoonFooterBundleInfo{}))
+		bundleSlice := unsafe.Slice((*C.LoonFooterBundleInfo)(bundles), len(entry.FooterBundles))
+		for i, b := range entry.FooterBundles {
+			bundleSlice[i].path = cstr(b.Path)
+			bundleSlice[i].file_size = C.int64_t(b.FileSize)
+			bundleSlice[i].min_path = cstr(b.MinPath)
+			bundleSlice[i].max_path = cstr(b.MaxPath)
+		}
+		cg.footer_bundles = (*C.LoonFooterBundleInfo)(bundles)
+	}
+	cg.num_of_footer_bundles = C.uint32_t(len(entry.FooterBundles))
 
 	if err := HandleLoonFFIResult(C.loon_transaction_add_column_group(handle, &cg)); err != nil {
 		return merr.WrapErrStorage(err, "commit manifest add_column_group")

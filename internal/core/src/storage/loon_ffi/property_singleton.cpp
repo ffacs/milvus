@@ -108,6 +108,7 @@ LoonFFIPropertiesSingleton::Init(CStorageConfig c_storage_config) {
                          c_storage_config.talon_enabled_stages,
                          c_storage_config.talon_enable_for_external_table};
         ApplyArrowReaderConfig(*properties);
+        ApplyReaderFooterBundleConfig(*properties);
         properties_ = std::move(properties);
     }
 }
@@ -130,6 +131,7 @@ LoonFFIPropertiesSingleton::SetArrowReaderConfig(
         auto properties =
             std::make_shared<milvus_storage::api::Properties>(*properties_);
         ApplyArrowReaderConfig(*properties);
+        ApplyReaderFooterBundleConfig(*properties);
         properties_ = std::move(properties);
         properties_cache_->entries.clean();
     }
@@ -245,6 +247,35 @@ LoonFFIPropertiesSingleton::ApplyArrowReaderConfig(
         properties,
         PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT,
         std::to_string(limits.range_size_limit_bytes).c_str());
+}
+
+void
+LoonFFIPropertiesSingleton::SetReaderFooterBundleEnable(bool enabled) {
+    std::unique_lock lck(mutex_);
+    if (properties_ != nullptr) {
+        auto properties =
+            std::make_shared<milvus_storage::api::Properties>(*properties_);
+        milvus_storage::api::SetValue(*properties,
+                                      PROPERTY_READER_FOOTER_BUNDLE_ENABLE,
+                                      enabled ? "true" : "false");
+        properties_ = std::move(properties);
+        properties_cache_->entries.clean();
+    }
+    reader_footer_bundle_enable_.store(enabled, std::memory_order_release);
+}
+
+bool
+LoonFFIPropertiesSingleton::GetReaderFooterBundleEnable() const {
+    return reader_footer_bundle_enable_.load(std::memory_order_acquire);
+}
+
+void
+LoonFFIPropertiesSingleton::ApplyReaderFooterBundleConfig(
+    milvus_storage::api::Properties& properties) const {
+    milvus_storage::api::SetValue(
+        properties,
+        PROPERTY_READER_FOOTER_BUNDLE_ENABLE,
+        GetReaderFooterBundleEnable() ? "true" : "false");
 }
 
 }  // namespace milvus::storage

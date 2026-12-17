@@ -1373,6 +1373,52 @@ TEST_F(StorageTest, InitArrowReaderConfig) {
               default_cache_options.range_size_limit);
 }
 
+TEST_F(StorageTest, ReaderFooterBundleConfig) {
+    const bool previous = GetReaderFooterBundleEnable();
+    EXPECT_TRUE(previous);
+
+    auto initial_props =
+        LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+    ASSERT_NE(initial_props, nullptr);
+    auto initial_val = milvus_storage::api::GetValue<bool>(
+        initial_props, PROPERTY_READER_FOOTER_BUNDLE_ENABLE);
+    ASSERT_TRUE(initial_val.ok()) << initial_val.status().ToString();
+    EXPECT_TRUE(initial_val.ValueOrDie());
+
+    auto status = SetReaderFooterBundleEnable(false);
+    ASSERT_EQ(status.error_code, Success) << status.error_msg;
+    EXPECT_FALSE(GetReaderFooterBundleEnable());
+
+    auto disabled_props =
+        LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+    ASSERT_NE(disabled_props, nullptr);
+    EXPECT_NE(initial_props, disabled_props);
+    auto disabled_val = milvus_storage::api::GetValue<bool>(
+        disabled_props, PROPERTY_READER_FOOTER_BUNDLE_ENABLE);
+    ASSERT_TRUE(disabled_val.ok()) << disabled_val.status().ToString();
+    EXPECT_FALSE(disabled_val.ValueOrDie());
+
+    // Previously captured immutable snapshot must remain unchanged.
+    auto old_val = milvus_storage::api::GetValue<bool>(
+        initial_props, PROPERTY_READER_FOOTER_BUNDLE_ENABLE);
+    ASSERT_TRUE(old_val.ok()) << old_val.status().ToString();
+    EXPECT_TRUE(old_val.ValueOrDie());
+
+    // Freshly constructed properties (index build / FFI reader paths) must
+    // also observe the updated reader kill-switch.
+    auto fresh_props =
+        MakeInternalPropertiesFromStorageConfig(get_azure_storage_config());
+    ASSERT_NE(fresh_props, nullptr);
+    auto fresh_val = milvus_storage::api::GetValue<bool>(
+        fresh_props, PROPERTY_READER_FOOTER_BUNDLE_ENABLE);
+    ASSERT_TRUE(fresh_val.ok()) << fresh_val.status().ToString();
+    EXPECT_FALSE(fresh_val.ValueOrDie());
+
+    status = SetReaderFooterBundleEnable(previous);
+    ASSERT_EQ(status.error_code, Success) << status.error_msg;
+    EXPECT_EQ(GetReaderFooterBundleEnable(), previous);
+}
+
 // Freshly-built loon properties (index build / FFI reader paths construct
 // them per task via MakeInternalPropertiesFromStorageConfig, bypassing
 // LoonFFIPropertiesSingleton's cached map) must still carry the configured

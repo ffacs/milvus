@@ -3602,6 +3602,12 @@ func Test_parseV3SegmentID(t *testing.T) {
 		assert.Equal(t, int64(400), segID)
 	})
 
+	t.Run("valid V3 footer bundle metadata path", func(t *testing.T) {
+		segID, err := parseV3SegmentID(rootPath, "files/insert_log/1/10/400/_metadata/footers-00000000-0000-0000-0000-000000000001.parquet")
+		assert.NoError(t, err)
+		assert.Equal(t, int64(400), segID)
+	})
+
 	t.Run("not insert_log prefix", func(t *testing.T) {
 		_, err := parseV3SegmentID(rootPath, "files/delta_log/1/10/100/501")
 		assert.Error(t, err)

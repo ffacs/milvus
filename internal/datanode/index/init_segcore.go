@@ -109,6 +109,9 @@ func InitSegcore(nodeID int64) error {
 	if err := initcore.InitArrowReaderConfig(paramtable.Get()); err != nil {
 		return err
 	}
+	if err := initcore.InitFooterBundleConfig(paramtable.Get()); err != nil {
+		return err
+	}
 	if err := initcore.InitExternalVectorNullPolicy(paramtable.Get()); err != nil {
 		return err
 	}
@@ -136,6 +139,7 @@ func InitSegcore(nodeID int64) error {
 	// Wire hot-reload watchers so reader / coalescing-limit changes take effect
 	// without restart, matching QueryNode behavior.
 	initcore.RegisterArrowReaderConfigWatchers(paramtable.Get(), "datanode")
+	initcore.RegisterFooterBundleConfigWatcher(paramtable.Get(), "datanode")
 	initcore.RegisterLoonReaderConfigWatchers(paramtable.Get(), "datanode")
 	initcore.RegisterJSONStatsBuildExecutorWatcher(paramtable.Get(), "datanode")
 	initcore.RegisterJSONStatsBuildMemoryBudgetWatcher(paramtable.Get(), "datanode")

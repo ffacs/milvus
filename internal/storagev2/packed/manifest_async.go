@@ -430,7 +430,7 @@ func GetManifestLobFilesAsync(ctx context.Context, io *ManifestIOContext, manife
 		return nil, err
 	}
 	defer C.loon_manifest_destroy(manifest)
-	return manifestLobFiles(manifest), nil
+	return manifestLobFiles(manifest)
 }
 
 func getManifestAsync(ctx context.Context, io *ManifestIOContext, manifestPath string, config *indexpb.StorageConfig) (*C.LoonManifest, error) {

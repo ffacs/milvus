@@ -4052,3 +4052,301 @@ func TestSampleExternalFieldSizesHistoricalStruct(t *testing.T) {
 		})
 	}
 }
+
+func TestMakePropertiesFromStorageConfig_FooterBundle(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	t.Cleanup(func() {
+		_ = params.Reset(params.CommonCfg.StorageFooterBundleSegmentEnable.Key)
+		_ = params.Reset(params.CommonCfg.StorageFooterBundleReaderEnable.Key)
+	})
+
+	config := &indexpb.StorageConfig{
+		StorageType: "local",
+		BucketName:  t.TempDir(),
+		RootPath:    t.TempDir(),
+	}
+
+	props, err := MakePropertiesFromStorageConfig(config, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "false", loonPropertyString(props, PropertySegmentFooterBundleEnable))
+	assert.Equal(t, "true", loonPropertyString(props, PropertyReaderFooterBundleEnable))
+	FreeProperties(props)
+
+	require.NoError(t, params.Save(params.CommonCfg.StorageFooterBundleSegmentEnable.Key, "true"))
+	require.NoError(t, params.Save(params.CommonCfg.StorageFooterBundleReaderEnable.Key, "false"))
+
+	props, err = MakePropertiesFromStorageConfig(config, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "true", loonPropertyString(props, PropertySegmentFooterBundleEnable))
+	assert.Equal(t, "false", loonPropertyString(props, PropertyReaderFooterBundleEnable))
+	FreeProperties(props)
+
+	props, err = MakePropertiesFromStorageConfig(config, map[string]string{
+		PropertySegmentFooterBundleEnable: "false",
+		PropertyReaderFooterBundleEnable:  "true",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "false", loonPropertyString(props, PropertySegmentFooterBundleEnable))
+	assert.Equal(t, "true", loonPropertyString(props, PropertyReaderFooterBundleEnable))
+	FreeProperties(props)
+}
+
+func writeTestParquetFile(t *testing.T, filename string, values []int64) {
+	t.Helper()
+	as := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+	}, nil)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, as)
+	defer b.Release()
+	b.Field(0).(*array.Int64Builder).AppendValues(values, nil)
+	rec := b.NewRecord()
+	defer rec.Release()
+
+	f, err := os.Create(filename)
+	require.NoError(t, err)
+	defer f.Close()
+	writer, err := pqarrow.NewFileWriter(as, f, parquet.NewWriterProperties(), pqarrow.DefaultWriterProps())
+	require.NoError(t, err)
+	require.NoError(t, writer.Write(rec))
+	require.NoError(t, writer.Close())
+}
+
+func TestCreateSegmentManifestWithBasePathAndExtfs_FooterBundle(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	t.Cleanup(func() {
+		_ = params.Reset(params.CommonCfg.StorageFooterBundleSegmentEnable.Key)
+		_ = params.Reset(params.CommonCfg.StorageFooterBundleReaderEnable.Key)
+	})
+
+	dir := t.TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", BucketName: dir, RootPath: dir}
+
+	file1 := filepath.Join(dir, "part-000.parquet")
+	file2 := filepath.Join(dir, "part-001.parquet")
+	writeTestParquetFile(t, file1, []int64{1, 2, 3})
+	writeTestParquetFile(t, file2, []int64{4, 5})
+
+	fragments := []Fragment{
+		{FragmentID: 0, FilePath: file1, StartRow: 0, EndRow: 3, RowCount: 3},
+		{FragmentID: 1, FilePath: file2, StartRow: 0, EndRow: 2, RowCount: 2},
+	}
+
+	// Disabled by default: no footer bundle files are written.
+	baseDisabled := filepath.Join(dir, "seg-disabled")
+	manifestDisabled, err := CreateSegmentManifestWithBasePathAndExtfs(
+		context.Background(), baseDisabled, externalspec.FormatParquet, []string{"id"}, fragments, cfg, ExternalSpecContext{},
+	)
+	require.NoError(t, err)
+	bundlesDisabled, err := readManifestFooterBundles(manifestDisabled, cfg)
+	require.NoError(t, err)
+	assert.Empty(t, bundlesDisabled)
+
+	// Enabled: footer bundle shard is created and persisted in Manifest v8.
+	require.NoError(t, params.Save(params.CommonCfg.StorageFooterBundleSegmentEnable.Key, "true"))
+	baseEnabled := filepath.Join(dir, "seg-enabled")
+	manifestEnabled, err := CreateSegmentManifestWithBasePathAndExtfs(
+		context.Background(), baseEnabled, externalspec.FormatParquet, []string{"id"}, fragments, cfg, ExternalSpecContext{},
+	)
+	require.NoError(t, err)
+
+	bundles, err := readManifestFooterBundles(manifestEnabled, cfg)
+	require.NoError(t, err)
+	require.Len(t, bundles, 1)
+	assert.Greater(t, bundles[0].FileSize, int64(0))
+	assert.Equal(t, file1, bundles[0].MinPath)
+	assert.Equal(t, file2, bundles[0].MaxPath)
+	_, statErr := os.Stat(bundles[0].Path)
+	require.NoError(t, statErr, "footer bundle file must exist on disk")
+
+	// Incremental refresh contract: backfilled file_size/footer_size properties
+	// must not change FragmentIdentity for bare Parquet files.
+	readBack, err := ReadFragmentsFromManifest(manifestEnabled, cfg, []string{"id"})
+	require.NoError(t, err)
+	require.Len(t, readBack, 2)
+	assert.Equal(t, FragmentIdentity(fragments[0]), FragmentIdentity(readBack[0]))
+	assert.Equal(t, FragmentIdentity(fragments[1]), FragmentIdentity(readBack[1]))
+	assert.NotEmpty(t, readBack[0].Properties["file_size"])
+	assert.NotEmpty(t, readBack[0].Properties["footer_size"])
+}
+
+func TestCreateSegmentManifestWithBasePathAndExtfs_FooterBundleCleanupOnCommitFailure(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.CommonCfg.StorageFooterBundleSegmentEnable.Key, "true"))
+	t.Cleanup(func() {
+		_ = params.Reset(params.CommonCfg.StorageFooterBundleSegmentEnable.Key)
+	})
+
+	dir := t.TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", BucketName: dir, RootPath: dir}
+
+	file1 := filepath.Join(dir, "part-000.parquet")
+	writeTestParquetFile(t, file1, []int64{10, 20, 30})
+
+	basePath := filepath.Join(dir, "seg-fail-commit")
+	fragments := []Fragment{
+		{FragmentID: 0, FilePath: file1, StartRow: 0, EndRow: 3, RowCount: 3},
+	}
+
+	commitErr := merr.WrapErrServiceUnavailableMsg("injected commit failure")
+	var acquireCalls atomic.Int32
+	var sawPreCommitBundle atomic.Bool
+	patch := mockey.Mock(acquireManifestFFI).To(func(ctx context.Context) error {
+		// Call 1: buildFooterBundleForColumnGroups
+		// Call 2: openTransaction
+		// Call 3: commitTransactionContext (bundle must already exist on disk)
+		// Call 4: cleanupFooterBundleFiles -> deleteFileWithHandle
+		if acquireCalls.Add(1) == 3 {
+			preCommitMatches, globErr := filepath.Glob(filepath.Join(basePath, ManifestDir, "footers-*.parquet"))
+			if globErr == nil && len(preCommitMatches) == 1 {
+				sawPreCommitBundle.Store(true)
+			}
+			return commitErr
+		}
+		return manifestFFI.acquire(ctx)
+	}).Build()
+	defer patch.UnPatch()
+
+	_, err := CreateSegmentManifestWithBasePathAndExtfs(
+		context.Background(), basePath, externalspec.FormatParquet, []string{"id"}, fragments, cfg, ExternalSpecContext{},
+	)
+	require.ErrorIs(t, err, commitErr)
+	assert.True(t, sawPreCommitBundle.Load(), "footer bundle shard must exist on disk before commit fails")
+
+	matches, globErr := filepath.Glob(filepath.Join(basePath, ManifestDir, "footers-*.parquet"))
+	require.NoError(t, globErr)
+	assert.Empty(t, matches, "uncommitted footer bundle files should be best-effort deleted on commit failure")
+}
+
+func TestCreateSegmentManifestWithBasePathAndExtfs_CancellationPreservedAndCleansBundles(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.CommonCfg.StorageFooterBundleSegmentEnable.Key, "true"))
+	t.Cleanup(func() {
+		_ = params.Reset(params.CommonCfg.StorageFooterBundleSegmentEnable.Key)
+	})
+
+	for _, tc := range []struct {
+		name         string
+		cancelOnCall int32
+	}{
+		{name: "cancel_during_open", cancelOnCall: 2},
+		{name: "cancel_during_commit", cancelOnCall: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := &indexpb.StorageConfig{StorageType: "local", BucketName: dir, RootPath: dir}
+
+			file1 := filepath.Join(dir, "part-000.parquet")
+			writeTestParquetFile(t, file1, []int64{10, 20, 30})
+
+			basePath := filepath.Join(dir, "seg-"+tc.name)
+			fragments := []Fragment{
+				{FragmentID: 0, FilePath: file1, StartRow: 0, EndRow: 3, RowCount: 3},
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var acquireCalls atomic.Int32
+			var sawPreCancelBundle atomic.Bool
+			patch := mockey.Mock(acquireManifestFFI).To(func(callCtx context.Context) error {
+				if acquireCalls.Add(1) == tc.cancelOnCall {
+					preMatches, globErr := filepath.Glob(filepath.Join(basePath, ManifestDir, "footers-*.parquet"))
+					if globErr == nil && len(preMatches) == 1 {
+						sawPreCancelBundle.Store(true)
+					}
+					cancel()
+					return callCtx.Err()
+				}
+				return manifestFFI.acquire(callCtx)
+			}).Build()
+			defer patch.UnPatch()
+
+			_, err := CreateSegmentManifestWithBasePathAndExtfs(
+				ctx, basePath, externalspec.FormatParquet, []string{"id"}, fragments, cfg, ExternalSpecContext{},
+			)
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, context.Canceled, err, "cancellation must not be masked under storage error code")
+			assert.True(t, sawPreCancelBundle.Load(), "footer bundle shard must exist before cancellation")
+
+			matches, globErr := filepath.Glob(filepath.Join(basePath, ManifestDir, "footers-*.parquet"))
+			require.NoError(t, globErr)
+			assert.Empty(t, matches, "uncommitted footer bundle files should be deleted on cancellation")
+		})
+	}
+}
+
+func TestAppendSegmentManifestColumns_PreservesFooterBundles(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.CommonCfg.StorageFooterBundleSegmentEnable.Key, "true"))
+	t.Cleanup(func() {
+		_ = params.Reset(params.CommonCfg.StorageFooterBundleSegmentEnable.Key)
+	})
+
+	dir := t.TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", BucketName: dir, RootPath: dir}
+
+	file1 := filepath.Join(dir, "part-000.parquet")
+	writeTestParquetFile(t, file1, []int64{1, 2, 3})
+
+	basePath := filepath.Join(dir, "seg-append-bundles")
+	fragments := []Fragment{
+		{FragmentID: 0, FilePath: file1, StartRow: 0, EndRow: 3, RowCount: 3},
+	}
+
+	manifestPath, err := CreateSegmentManifestWithBasePathAndExtfs(
+		context.Background(), basePath, externalspec.FormatParquet, []string{"id"}, fragments, cfg, ExternalSpecContext{},
+	)
+	require.NoError(t, err)
+
+	initialBundles, err := readManifestFooterBundles(manifestPath, cfg)
+	require.NoError(t, err)
+	require.Len(t, initialBundles, 1)
+
+	updatedManifest, err := AppendSegmentManifestColumns(
+		context.Background(), manifestPath, externalspec.FormatParquet, []string{"score"}, fragments, cfg,
+	)
+	require.NoError(t, err)
+
+	groups, err := ReadManifestColumnGroups(updatedManifest, cfg)
+	require.NoError(t, err)
+	require.Len(t, groups, 2)
+	assert.Equal(t, []string{"id"}, groups[0].Columns)
+	assert.Equal(t, []string{"score"}, groups[1].Columns)
+	assert.Equal(t, initialBundles, groups[0].FooterBundles)
+	assert.Equal(t, initialBundles, groups[1].FooterBundles)
+}
+
+func TestFilesystemDeletePath(t *testing.T) {
+	paramtable.Init()
+	cfg := &indexpb.StorageConfig{
+		StorageType: "remote",
+		Address:     "localhost:9000",
+		BucketName:  "my-bucket",
+	}
+	props, err := MakePropertiesFromStorageConfig(cfg, map[string]string{
+		ExtfsPrefixForCollection(42) + "bucket_name": "external-bucket",
+	})
+	require.NoError(t, err)
+	defer FreeProperties(props)
+
+	assert.Equal(t, "/tmp/seg/_metadata/footers-1.parquet",
+		filesystemDeletePath("/tmp/seg/_metadata/footers-1.parquet", props, ExternalSpecContext{}))
+	assert.Equal(t, "/tmp/seg/_metadata/footers-1.parquet",
+		filesystemDeletePath("file:///tmp/seg/_metadata/footers-1.parquet", props, ExternalSpecContext{}))
+	assert.Equal(t, "files/seg/_metadata/footers-1.parquet",
+		filesystemDeletePath("s3://localhost:9000/my-bucket/files/seg/_metadata/footers-1.parquet", props, ExternalSpecContext{}))
+	assert.Equal(t, "files/seg/_metadata/footers-1.parquet",
+		filesystemDeletePath("s3://my-bucket/files/seg/_metadata/footers-1.parquet", props, ExternalSpecContext{}))
+	assert.Equal(t, "seg/_metadata/footers-1.parquet",
+		filesystemDeletePath("s3:///external-bucket/seg/_metadata/footers-1.parquet", props, ExternalSpecContext{
+			CollectionID: 42,
+			Source:       "s3://external-bucket/data",
+		}))
+	assert.Equal(t, "files/seg/_metadata/footers-1.parquet",
+		filesystemDeletePath("s3://other-bucket/files/seg/_metadata/footers-1.parquet", nil, ExternalSpecContext{}))
+}

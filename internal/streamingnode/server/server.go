@@ -61,6 +61,7 @@ func (s *Server) init() {
 	if err := initcore.InitQueryNode(context.TODO()); err != nil {
 		panic(fmt.Sprintf("init query node segcore failed, %+v", err))
 	}
+	initcore.RegisterFooterBundleConfigWatcher(paramtable.Get(), "streamingnode")
 
 	mlog.Info(context.TODO(), "streamingnode server initialized")
 }

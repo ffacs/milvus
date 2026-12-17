@@ -296,6 +296,7 @@ func (node *QueryNode) RegisterSegcoreConfigWatcher() {
 				mlog.Int64("bytes", newBytes))
 		}))
 	initcore.RegisterArrowReaderConfigWatchers(pt, "querynode")
+	initcore.RegisterFooterBundleConfigWatcher(pt, "querynode")
 }
 
 func getIndexEngineVersion() (minimal, current, maximum int32) {

@@ -196,6 +196,9 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := InitFooterBundleConfig(paramtable.Get()); err != nil {
+		return err
+	}
 	if err := InitExternalVectorNullPolicy(paramtable.Get()); err != nil {
 		return err
 	}

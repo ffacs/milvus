@@ -209,6 +209,22 @@ InitArrowReaderConfig(CArrowReaderConfig c_arrow_reader_config) {
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+CStatus
+SetReaderFooterBundleEnable(bool enabled) {
+    try {
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .SetReaderFooterBundleEnable(enabled);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+bool
+GetReaderFooterBundleEnable() {
+    return milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+        .GetReaderFooterBundleEnable();
+}
+
 void
 SetExternalVectorPartialNullAsRowNull(bool enabled) {
     milvus::storage::SetExternalVectorPartialNullAsRowNull(enabled);

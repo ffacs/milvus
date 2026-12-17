@@ -224,6 +224,32 @@ func RegisterArrowReaderConfigWatchers(pt *paramtable.ComponentParam, source str
 		config.NewHandler(pt.CommonCfg.ArrowReaderRangeSizeLimitBytes.Key, handler))
 }
 
+// RegisterFooterBundleConfigWatcher wires hot-reload of the reader-side footer
+// bundle kill-switch to paramtable updates and reconciles the current value
+// after registration so updates in the startup window are not lost. `source`
+// identifies the component in the log entry.
+func RegisterFooterBundleConfigWatcher(pt *paramtable.ComponentParam, source string) {
+	handler := func(evt *config.Event) {
+		if !evt.HasUpdated {
+			return
+		}
+		if err := InitFooterBundleConfig(pt); err != nil {
+			mlog.Warn(context.TODO(), "failed to reconfigure footer bundle reader config",
+				mlog.String("source", source), mlog.Err(err))
+			return
+		}
+		mlog.Info(context.TODO(), "footer bundle reader config reconfigured",
+			mlog.String("source", source),
+			mlog.Bool("readerEnable", pt.CommonCfg.StorageFooterBundleReaderEnable.GetAsBool()))
+	}
+	pt.Watch(pt.CommonCfg.StorageFooterBundleReaderEnable.Key,
+		config.NewHandler(pt.CommonCfg.StorageFooterBundleReaderEnable.Key, handler))
+	if err := InitFooterBundleConfig(pt); err != nil {
+		mlog.Warn(context.TODO(), "failed to reconcile footer bundle reader config after watcher registration",
+			mlog.String("source", source), mlog.Err(err))
+	}
+}
+
 // LogLoonReaderConfig logs the milvus-storage reader settings in effect, with
 // automatic (-1) values resolved, so the startup log shows what a DataNode
 // actually runs with. `source` identifies the component.

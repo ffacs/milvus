@@ -90,6 +90,125 @@ func WriteFile(
 	return HandleLoonFFIResult(result)
 }
 
+// deleteFilesWithProperties deletes one or more files sharing the same
+// filesystem target using a single LoonProperties handle and reused
+// FileSystemHandle. Used for best-effort cleanup of uncommitted artifacts
+// such as footer bundle files on transaction failure.
+func deleteFilesWithProperties(
+	ctx context.Context,
+	cProperties *C.LoonProperties,
+	fsPath string,
+	filePaths []string,
+	extfs ExternalSpecContext,
+	onErr func(filePath string, err error),
+) {
+	if cProperties == nil || len(filePaths) == 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		if onErr != nil {
+			onErr(filePaths[0], err)
+		}
+		return
+	}
+	if fsPath == "" {
+		fsPath = filePaths[0]
+	}
+
+	cFSPath := C.CString(fsPath)
+	defer C.free(unsafe.Pointer(cFSPath))
+
+	var fsHandle C.FileSystemHandle
+	result := C.loon_filesystem_get(cProperties, cFSPath, C.uint32_t(len(fsPath)), &fsHandle)
+	if err := HandleLoonFFIResult(result); err != nil {
+		if onErr != nil {
+			onErr(fsPath, merr.WrapErrStorage(err, "failed to get filesystem for delete"))
+		}
+		return
+	}
+	defer C.loon_filesystem_destroy(fsHandle)
+
+	for _, filePath := range filePaths {
+		if filePath == "" {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			if onErr != nil {
+				onErr(filePath, err)
+			}
+			return
+		}
+		deletePath := filesystemDeletePath(filePath, cProperties, extfs)
+		if err := deleteFileWithHandle(ctx, fsHandle, deletePath); err != nil {
+			if onErr != nil {
+				onErr(filePath, err)
+			}
+		}
+	}
+}
+
+func deleteFileWithHandle(ctx context.Context, fsHandle C.FileSystemHandle, deletePath string) error {
+	if err := acquireManifestFFI(ctx); err != nil {
+		return err
+	}
+	defer releaseManifestFFI()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cPath := C.CString(deletePath)
+	defer C.free(unsafe.Pointer(cPath))
+	result := C.loon_filesystem_delete_file(fsHandle, cPath, C.uint32_t(len(deletePath)))
+	return HandleLoonFFIResult(result)
+}
+
+// filesystemDeletePath converts a stored file path or URI into the key/path
+// expected by loon_filesystem_delete_file for the filesystem resolved from
+// cProperties. Handles local paths, file:// URIs, Milvus scheme://address/bucket/key
+// URIs, standard scheme://bucket/key URIs, and extfs-aliased URIs.
+func filesystemDeletePath(filePath string, cProperties *C.LoonProperties, extfs ExternalSpecContext) string {
+	u, err := url.Parse(filePath)
+	if err != nil || u.Scheme == "" {
+		return filePath
+	}
+	if strings.EqualFold(u.Scheme, "file") {
+		return u.Path
+	}
+	trimmed := strings.TrimPrefix(u.Path, "/")
+	if extfs.Source != "" && cProperties != nil {
+		if resolved, err := externalFilesystemFilePath(filePath, cProperties, extfs); err == nil && resolved != filePath {
+			return resolved
+		}
+		if u.Host == "" {
+			extBucket := loonPropertyString(cProperties, ExtfsPrefixForCollection(extfs.CollectionID)+"bucket_name")
+			if extBucket != "" && strings.HasPrefix(trimmed, extBucket+"/") {
+				return strings.TrimPrefix(trimmed, extBucket+"/")
+			}
+		}
+	}
+	if cProperties != nil {
+		bucketName := loonPropertyString(cProperties, PropertyFSBucketName)
+		address := loonPropertyString(cProperties, PropertyFSAddress)
+		if u.Host != "" && bucketName != "" && u.Host == bucketName {
+			return trimmed
+		}
+		if bucketName != "" && strings.HasPrefix(trimmed, bucketName+"/") {
+			return strings.TrimPrefix(trimmed, bucketName+"/")
+		}
+		if address != "" {
+			if addrHost, err := propertyAddressHost(address); err == nil && addrHost != "" && u.Host == addrHost {
+				if _, key, ok := strings.Cut(trimmed, "/"); ok {
+					return key
+				}
+				return trimmed
+			}
+		}
+	}
+	return trimmed
+}
+
 // ReadFile reads an entire file using milvus-storage filesystem FFI.
 func ReadFile(
 	storageConfig *indexpb.StorageConfig,

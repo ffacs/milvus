@@ -975,3 +975,55 @@ func TestCreateMilvusTableManifestFromSegmentManifests_VirtualPKSkipsSourceBloom
 	require.NoError(t, err)
 	assert.EqualValues(t, 0, memorySize)
 }
+
+func TestLobFileInfoRoundTrip_TotalBytesAndProperties(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	pt.Save(pt.CommonCfg.StorageType.Key, "local")
+	dir := t.TempDir()
+	pt.Save(pt.LocalStorageCfg.Path.Key, dir)
+	t.Cleanup(func() {
+		pt.Reset(pt.CommonCfg.StorageType.Key)
+		pt.Reset(pt.LocalStorageCfg.Path.Key)
+	})
+
+	storageConfig := &indexpb.StorageConfig{
+		RootPath:    dir,
+		StorageType: "local",
+	}
+
+	basePath := filepath.Join(dir, "insert_log/1/2/3")
+	manifestPath := createBaseManifest(t, basePath, storageConfig)
+
+	lobWithProps := LobFileInfo{
+		Path:          filepath.Join(dir, "insert_log/1/2/lobs/102/_data/lob-1.bin"),
+		FieldID:       102,
+		TotalRows:     100,
+		ValidRows:     80,
+		FileSizeBytes: 4096,
+		TotalBytes:    123456,
+		Properties: map[string]string{
+			"encoding": "zstd",
+			"source":   "compaction",
+		},
+	}
+	lobWithoutProps := LobFileInfo{
+		Path:          filepath.Join(dir, "insert_log/1/2/lobs/102/_data/lob-2.bin"),
+		FieldID:       102,
+		TotalRows:     50,
+		ValidRows:     50,
+		FileSizeBytes: 1024,
+		TotalBytes:    0,
+	}
+
+	updatedPath, err := AddLobFilesToTransaction(manifestPath, storageConfig, []LobFileInfo{lobWithProps, lobWithoutProps})
+	require.NoError(t, err)
+
+	got, err := GetManifestLobFiles(updatedPath, storageConfig)
+	require.NoError(t, err)
+	require.Equal(t, []LobFileInfo{lobWithProps, lobWithoutProps}, got)
+
+	manifestFiles, err := ReadManifestFiles(updatedPath, storageConfig)
+	require.NoError(t, err)
+	require.Equal(t, []LobFileInfo{lobWithProps, lobWithoutProps}, manifestFiles.LobFiles)
+}

@@ -652,6 +652,25 @@ func InitArrowReaderConfig(params *paramtable.ComponentParam) error {
 	return HandleCStatus(&status, "InitArrowReaderConfig failed")
 }
 
+// footerBundleConfigMu serializes read-then-apply in InitFooterBundleConfig so
+// concurrent hot-reload events and post-registration reconciliation cannot
+// publish an older paramtable value over a newer one.
+var footerBundleConfigMu sync.Mutex
+
+// InitFooterBundleConfig publishes the reader-side footer bundle switch to C++
+// LoonFFIPropertiesSingleton so QueryNode and DataNode readers observe it.
+func InitFooterBundleConfig(params *paramtable.ComponentParam) error {
+	footerBundleConfigMu.Lock()
+	defer footerBundleConfigMu.Unlock()
+
+	status := C.SetReaderFooterBundleEnable(C.bool(params.CommonCfg.StorageFooterBundleReaderEnable.GetAsBool()))
+	return HandleCStatus(&status, "SetReaderFooterBundleEnable failed")
+}
+
+func readerFooterBundleEnabled() bool {
+	return bool(C.GetReaderFooterBundleEnable())
+}
+
 // InitExternalVectorNullPolicy publishes the process-wide normalization policy
 // used by both QueryNode external reads and DataNode index builds. The setting
 // is intentionally startup-only so one task cannot observe different semantics

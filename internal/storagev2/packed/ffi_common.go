@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -85,6 +86,9 @@ var (
 	PropertyWriterEncKey    = C.GoString(C.loon_properties_writer_enc_key)       // Base64-encoded encryption key for the FFI writer
 	PropertyWriterEncMeta   = C.GoString(C.loon_properties_writer_enc_meta)      // Encoded metadata containing zone ID, collection ID, and key version
 	PropertyWriterEncAlgo   = C.GoString(C.loon_properties_writer_enc_algorithm) // Encryption algorithm (e.g., "AES_GCM_V1")
+
+	PropertySegmentFooterBundleEnable = C.GoString(C.loon_properties_segment_footer_bundle_enable)
+	PropertyReaderFooterBundleEnable  = C.GoString(C.loon_properties_reader_footer_bundle_enable)
 )
 
 func writerEncryptionProperties(storagePluginContext *indexcgopb.StoragePluginContext) (map[string]string, error) {
@@ -262,6 +266,12 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 
 	keys = append(keys, PropertyWriterFormat)
 	values = append(values, paramtable.Get().DataNodeCfg.StorageFormat.GetValue())
+
+	keys = append(keys, PropertySegmentFooterBundleEnable)
+	values = append(values, strconv.FormatBool(paramtable.Get().CommonCfg.StorageFooterBundleSegmentEnable.GetAsBool()))
+
+	keys = append(keys, PropertyReaderFooterBundleEnable)
+	values = append(values, strconv.FormatBool(paramtable.Get().CommonCfg.StorageFooterBundleReaderEnable.GetAsBool()))
 
 	// Store the External Table mode in the same properties map; it is consumed
 	// by InjectExternalSpecProperties once the collection is known.
@@ -577,11 +587,25 @@ func openManifest(ctx context.Context, manifest ManifestJSON, cProperties *C.Loo
 // commitTransaction commits handle and returns the manifest path of the
 // revision it wrote on basePath, recording the size of the manifest object.
 func commitTransaction(handle C.LoonTransactionHandle, basePath string, storageConfig *indexpb.StorageConfig) (string, error) {
+	return commitTransactionContext(context.Background(), handle, basePath, storageConfig)
+}
+
+// commitTransactionContext commits handle while honoring ctx cancellation
+// before entering the blocking C commit call.
+func commitTransactionContext(ctx context.Context, handle C.LoonTransactionHandle, basePath string, storageConfig *indexpb.StorageConfig) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var version, size C.int64_t
 	// The commit writes the manifest revision and blocks the calling
 	// goroutine's OS thread; bound it process-wide like openTransaction.
-	acquireManifestFFI(context.Background())
+	if err := acquireManifestFFI(ctx); err != nil {
+		return "", err
+	}
 	defer releaseManifestFFI()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if err := HandleLoonFFIResult(C.loon_transaction_commit(handle, &version, &size)); err != nil {
 		return "", err
 	}
@@ -643,11 +667,13 @@ func SameManifestPath(a, b string) bool {
 // LobFileInfo represents metadata for a LOB (Large Object) file.
 // used for TEXT column compaction strategy decision (hole ratio calculation)
 type LobFileInfo struct {
-	Path          string // relative path to the LOB file
-	FieldID       int64  // field ID this LOB file belongs to
-	TotalRows     int64  // total number of rows in the LOB file
-	ValidRows     int64  // number of valid (non-deleted) rows
-	FileSizeBytes int64  // size of the LOB file in bytes
+	Path          string            // relative path to the LOB file
+	FieldID       int64             // field ID this LOB file belongs to
+	TotalRows     int64             // total number of rows in the LOB file
+	ValidRows     int64             // number of valid (non-deleted) rows
+	FileSizeBytes int64             // size of the LOB file in bytes
+	TotalBytes    int64             // cumulative Arrow buffer bytes before encoding, or 0 if unavailable
+	Properties    map[string]string // optional key-value metadata
 }
 
 // AddLobFilesToTransaction adds multiple LOB files to the manifest at
@@ -677,20 +703,7 @@ func AddLobFilesToTransaction(manifestPath string, storageConfig *indexpb.Storag
 
 	// add all LOB files
 	for _, lobFile := range lobFiles {
-		cPath := C.CString(lobFile.Path)
-
-		cLobFile := C.LoonLobFileInfo{
-			path:            cPath,
-			field_id:        C.int64_t(lobFile.FieldID),
-			total_rows:      C.int64_t(lobFile.TotalRows),
-			valid_rows:      C.int64_t(lobFile.ValidRows),
-			file_size_bytes: C.int64_t(lobFile.FileSizeBytes),
-		}
-
-		result := C.loon_transaction_add_lob_file(cTransactionHandle, &cLobFile)
-		C.free(unsafe.Pointer(cPath))
-
-		if err := HandleLoonFFIResult(result); err != nil {
+		if err := addLobFileToTransaction(cTransactionHandle, lobFile); err != nil {
 			return "", merr.WrapErrStorage(err, "failed to add LOB file %s", lobFile.Path)
 		}
 	}
@@ -702,6 +715,71 @@ func AddLobFilesToTransaction(manifestPath string, storageConfig *indexpb.Storag
 	return newManifestPath, nil
 }
 
+func addLobFileToTransaction(handle C.LoonTransactionHandle, lobFile LobFileInfo) error {
+	var frees []unsafe.Pointer
+	defer func() {
+		for _, p := range frees {
+			C.free(p)
+		}
+	}()
+	cstr := func(s string) *C.char {
+		p := C.CString(s)
+		frees = append(frees, unsafe.Pointer(p))
+		return p
+	}
+
+	cLobFile := C.LoonLobFileInfo{
+		path:            cstr(lobFile.Path),
+		field_id:        C.int64_t(lobFile.FieldID),
+		total_rows:      C.int64_t(lobFile.TotalRows),
+		valid_rows:      C.int64_t(lobFile.ValidRows),
+		file_size_bytes: C.int64_t(lobFile.FileSizeBytes),
+		total_bytes:     C.int64_t(lobFile.TotalBytes),
+	}
+	if len(lobFile.Properties) > 0 {
+		keys := make([]string, 0, len(lobFile.Properties))
+		for k := range lobFile.Properties {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		ptrSize := C.size_t(unsafe.Sizeof((*C.char)(nil)))
+		cKeys := C.calloc(C.size_t(len(keys)), ptrSize)
+		cVals := C.calloc(C.size_t(len(keys)), ptrSize)
+		frees = append(frees, cKeys, cVals)
+		keySlice := unsafe.Slice((**C.char)(cKeys), len(keys))
+		valSlice := unsafe.Slice((**C.char)(cVals), len(keys))
+		for i, k := range keys {
+			keySlice[i] = cstr(k)
+			valSlice[i] = cstr(lobFile.Properties[k])
+		}
+		cLobFile.property_keys = (**C.char)(cKeys)
+		cLobFile.property_values = (**C.char)(cVals)
+		cLobFile.num_properties = C.uint32_t(len(keys))
+	}
+
+	return HandleLoonFFIResult(C.loon_transaction_add_lob_file(handle, &cLobFile))
+}
+
+func lobFilePropertiesFromC(keys, values **C.char, num C.uint32_t) (map[string]string, error) {
+	if num == 0 {
+		return nil, nil
+	}
+	if keys == nil || values == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("LOB file has %d properties but nil keys/values", num)
+	}
+	keySlice := unsafe.Slice(keys, int(num))
+	valSlice := unsafe.Slice(values, int(num))
+	props := make(map[string]string, len(keySlice))
+	for i := range keySlice {
+		if keySlice[i] == nil || valSlice[i] == nil {
+			return nil, merr.WrapErrDataIntegrityMsg("LOB file has nil property key or value at index %d", i)
+		}
+		props[C.GoString(keySlice[i])] = C.GoString(valSlice[i])
+	}
+	return props, nil
+}
+
 // GetManifestLobFiles retrieves LOB file information from a manifest.
 // this is used by compaction to calculate hole ratios for TEXT columns.
 func GetManifestLobFiles(manifestPath string, storageConfig *indexpb.StorageConfig) ([]LobFileInfo, error) {
@@ -711,27 +789,36 @@ func GetManifestLobFiles(manifestPath string, storageConfig *indexpb.StorageConf
 	}
 	defer C.loon_manifest_destroy(cManifest)
 
-	return manifestLobFiles(cManifest), nil
+	return manifestLobFiles(cManifest)
 }
 
-func manifestLobFiles(cManifest *C.LoonManifest) []LobFileInfo {
+func manifestLobFiles(cManifest *C.LoonManifest) ([]LobFileInfo, error) {
 	// extract LOB files from manifest
 	numFiles := int(cManifest.lob_files.num_files)
+	if numFiles > 0 && cManifest.lob_files.files == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest has %d LOB files but nil array", numFiles)
+	}
 	lobFiles := make([]LobFileInfo, 0, numFiles)
 
-	if numFiles > 0 && cManifest.lob_files.files != nil {
+	if numFiles > 0 {
 		// convert C array to Go slice
 		cFiles := unsafe.Slice(cManifest.lob_files.files, numFiles)
 		for _, cFile := range cFiles {
+			props, err := lobFilePropertiesFromC(cFile.property_keys, cFile.property_values, cFile.num_properties)
+			if err != nil {
+				return nil, err
+			}
 			lobFiles = append(lobFiles, LobFileInfo{
 				Path:          C.GoString(cFile.path),
 				FieldID:       int64(cFile.field_id),
 				TotalRows:     int64(cFile.total_rows),
 				ValidRows:     int64(cFile.valid_rows),
 				FileSizeBytes: int64(cFile.file_size_bytes),
+				TotalBytes:    int64(cFile.total_bytes),
+				Properties:    props,
 			})
 		}
 	}
 
-	return lobFiles
+	return lobFiles, nil
 }

@@ -1401,6 +1401,9 @@ common:
       partialNullPolicy: error
     externalSparseVector:
       conversionMemoryLimit: 268435456 # Positive byte budget for estimated additional buffers per external sparse-vector normalization call. Includes output, Arrow offsets/validity, sorting and encoding scratch; excludes source data, allocator overhead and other concurrent calls. Ordered Binary arrays reused without conversion are exempt. Requires a restart.
+    footerBundle:
+      segmentEnable: false # Aggregate trailing Parquet footer bytes into segment-level bundle files (_metadata/footers-*.parquet) when creating persistent external segment manifests. Requires immutable external Parquet files.
+      readerEnable: true # Allow milvus-storage readers to load Parquet footers from segment footer bundles when present in the manifest. Set to false as an operational kill-switch to fall back to per-file footer reads. Hot-reloading affects newly created readers; already-loaded QueryNode segments retain their property snapshot until reloaded.
   # Default value: auto
   # Valid values: [auto, avx512, avx2, avx, sse4_2]
   # This configuration is only used by querynode and indexnode, it selects CPU instruction set for Searching and Index-building.
