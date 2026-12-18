@@ -3025,12 +3025,27 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     }
 
     const bool enable_async_load = milvus::storage::LoadAsyncReadEnabled();
+    const auto prepare_start = std::chrono::high_resolution_clock::now();
     tasks = PrepareManifestLoadTasks(reader,
                                      schema_snapshot,
                                      segment_load_info,
                                      op_ctx,
                                      enable_async_load,
                                      std::move(tasks));
+    const auto prepare_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::high_resolution_clock::now() - prepare_start)
+            .count();
+    size_t lazy_task_count = 0;
+    size_t eager_task_count = 0;
+    for (const auto& t : tasks) {
+        if (t.lazy_materialization) {
+            ++lazy_task_count;
+        }
+        if (t.eager_load) {
+            ++eager_task_count;
+        }
+    }
     tasks.reserve(tasks.size() + vortex_tasks.size());
     for (auto& task : vortex_tasks) {
         tasks.emplace_back(std::move(task));
@@ -3099,9 +3114,44 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     }
     milvus::monitor::QueryStageTimer wait_timer(
         milvus::monitor::QueryStage::LoadColumnGroupsWait);
+    const auto wait_start = std::chrono::high_resolution_clock::now();
     storage::WaitAllFutures(load_group_futures);
+    const auto wait_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::high_resolution_clock::now() - wait_start)
+            .count();
     wait_timer.End();
     if (schema_snapshot->is_external_collection()) {
+        size_t total_files = 0;
+        size_t total_bundles = 0;
+        for (const auto& cg : *column_groups) {
+            if (cg) {
+                total_files += cg->files.size();
+                total_bundles += cg->footer_bundles.size();
+            }
+        }
+        const auto total_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::high_resolution_clock::now() - load_cg_start)
+                .count();
+        LOG_WARN(
+            "[FB_DIAG][LoadColumnGroups] seg={} coll={} files={} bundles={} "
+            "reader_fb={} has_cipher={} async={} lazy_cfg={} eager_tasks={} "
+            "lazy_tasks={}/{} prepare_ms={} wait_ms={} total_ms={}",
+            id_,
+            segment_load_info.GetCollectionID(),
+            total_files,
+            total_bundles,
+            storage_properties.GetReaderFooterBundleEnable(),
+            storage::PluginLoader::GetInstance().getCipherPlugin() != nullptr,
+            enable_async_load,
+            segcore_config_.get_lazy_column_group_enabled(),
+            eager_task_count,
+            lazy_task_count,
+            tasks.size(),
+            prepare_ms,
+            wait_ms,
+            total_ms);
         committer.Commit(
             [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
                 SynthesizeExternalSystemFields(
@@ -11833,6 +11883,16 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
         }
     }
 
+    if (is_external_collection) {
+        LOG_WARN(
+            "[FB_DIAG][TakeRetrieve] seg={} rows={} unique={} fields={} "
+            "take_ms={:.2f}",
+            id_,
+            size,
+            ctx.unique_offsets.size(),
+            take_field_ids.size(),
+            take_elapsed_ms);
+    }
     LOG_DEBUG(
         "[TakeAPI] segment {} used take() for {} rows ({} unique), "
         "{} fields, elapsed={:.2f}ms",
